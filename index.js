@@ -7,15 +7,16 @@ import path from "node:path";
 import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, useMultiFileAuthState } from "baileys";
 import pino from "pino";
 
-const API_URL = (process.env.API_URL || "").replace(/\/+$/, "");
+// The dashboard's address is already filled in. API_URL is only needed if the dashboard moves to another address.
+const DASHBOARD_URL = "https://project--4ff97a6c-f44e-4ac4-90f4-15f645276b19.lovable.app/api/public/bot";
+const API_URL = (process.env.API_URL || DASHBOARD_URL).replace(/\/+$/, "");
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const PORT = Number(process.env.PORT || 3000);
 const AUTH_DIR = path.resolve("./auth");
 const MAX_DELAY_MS = 15000;
 
-if (!API_URL || !BOT_TOKEN) {
-  console.error("Missing API_URL or BOT_TOKEN. Add both in the host's environment settings.");
-  process.exit(1);
+if (!BOT_TOKEN) {
+  console.error("BOT_TOKEN is missing. Add it in Render > Environment (create it in the dashboard, Bot page), then the bot starts by itself.");
 }
 
 let state = "connecting";
@@ -180,10 +181,23 @@ async function connect() {
   });
 }
 
-await restoreSession().catch((e) => {
-  console.error("Could not reach the dashboard:", e.message);
-  process.exit(1);
-});
+// Wait for the dashboard instead of stopping: the bot starts by itself once the dashboard answers.
+function explain(message) {
+  if (message.endsWith("404")) return "the dashboard is not published yet. Press Publish in Lovable.";
+  if (message.endsWith("401")) return "BOT_TOKEN is wrong or was replaced. Create a new one in the dashboard (Bot page) and put it in Render.";
+  return message;
+}
+for (;;) {
+  if (BOT_TOKEN) {
+    try {
+      await restoreSession();
+      break;
+    } catch (e) {
+      console.error("Waiting for the dashboard:", explain(e.message));
+    }
+  }
+  await sleep(20_000);
+}
 await connect();
 
 // Chat keys change as messages arrive; save them regularly so a restart never needs a new QR scan.
