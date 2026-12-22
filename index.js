@@ -10,34 +10,75 @@ import pino from "pino";
 // The dashboard's address is already filled in. API_URL is only needed if the dashboard moves to another address.
 const DASHBOARD_URL = "https://project--4ff97a6c-f44e-4ac4-90f4-15f645276b19.lovable.app/api/public/bot";
 const API_URL = (process.env.API_URL || DASHBOARD_URL).replace(/\/+$/, "");
-const BOT_TOKEN = process.env.BOT_TOKEN || "";
+// The host's own public address. Render fills RENDER_EXTERNAL_URL in by itself.
+const SELF_URL = (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || "").replace(/\/+$/, "");
+// The link code is handed over by the dashboard once this server's address is pasted there.
+let token = "";
 const PORT = Number(process.env.PORT || 3000);
 const AUTH_DIR = path.resolve("./auth");
 const MAX_DELAY_MS = 15000;
 
-if (!BOT_TOKEN) {
-  console.error("BOT_TOKEN is missing. Add it in Render > Environment (create it in the dashboard, Bot page), then the bot starts by itself.");
-}
 
 let state = "connecting";
 let phone = null;
 
-// Health page: the uptime monitor opens this address to keep the free host awake.
-http
-  .createServer((req, res) => {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, state }));
-  })
-  .listen(PORT, () => console.log(`Health page listening on port ${PORT}`));
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 2000) req.destroy();
+    });
+    req.on("end", () => resolve(raw));
+    req.on("error", () => resolve(""));
+    req.on("close", () => resolve(raw));
+  });
+}
+
+// A link code is accepted only if the dashboard itself confirms it, so nobody else can link this bot.
+async function acceptLinkCode(candidate) {
+  if (!/^[0-9a-f]{64}$/.test(candidate)) return false;
+  try {
+    const res = await fetch(`${API_URL}/session`, { headers: { authorization: `Bearer ${candidate}` } });
+    if (!res.ok) return false;
+  } catch {
+    return false;
+  }
+  token = candidate;
+  console.log("Linked to the dashboard");
+  return true;
+}
+
+// Health page (the uptime monitor opens it to keep the free host awake) and the linking door.
+http
+  .createServer(async (req, res) => {
+    const send = (code, body) => {
+      res.writeHead(code, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method === "POST" && req.url === "/link") {
+      let candidate = "";
+      try {
+        candidate = String(JSON.parse(await readBody(req)).token || "");
+      } catch {
+        candidate = "";
+      }
+      return (await acceptLinkCode(candidate)) ? send(200, { ok: true, linked: true }) : send(403, { error: "refused" });
+    }
+    send(200, { ok: true, state, linked: Boolean(token) });
+  })
+  .listen(PORT, () => console.log(`Listening on port ${PORT}`));
 
 async function api(method, route, body) {
   const res = await fetch(`${API_URL}${route}`, {
     method,
-    headers: { authorization: `Bearer ${BOT_TOKEN}`, "content-type": "application/json" },
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  // The dashboard no longer knows this link code: ask for a new one.
+  if (res.status === 401) token = "";
   if (!res.ok) throw new Error(`${method} ${route} -> ${res.status}`);
   return res.json();
 }
@@ -181,22 +222,46 @@ async function connect() {
   });
 }
 
-// Wait for the dashboard instead of stopping: the bot starts by itself once the dashboard answers.
-function explain(message) {
-  if (message.endsWith("404")) return "the dashboard is not published yet. Press Publish in Lovable.";
-  if (message.endsWith("401")) return "BOT_TOKEN is wrong or was replaced. Create a new one in the dashboard (Bot page) and put it in Render.";
-  return message;
+// Ask the dashboard for the link code. It sends one only to the address saved in it.
+let lastNote = "";
+function note(text) {
+  if (text !== lastNote) console.log(text);
+  lastNote = text;
 }
+async function hello() {
+  if (!SELF_URL) return note("This host did not tell the bot its own address. Add PUBLIC_URL with the service address.");
+  try {
+    const res = await fetch(`${API_URL}/hello`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: SELF_URL }),
+    });
+    if (res.ok || res.status === 429) return;
+    const reason = (await res.json().catch(() => ({}))).error;
+    if (reason === "not_linked") {
+      note(`Not linked yet. Open the dashboard (Bot page), paste this address and press link: ${SELF_URL}`);
+    } else if (res.status === 404) {
+      note("The dashboard is not published yet. Press Publish in Lovable; the bot keeps waiting.");
+    } else {
+      note(`The dashboard answered ${res.status}; trying again.`);
+    }
+  } catch (e) {
+    note(`Could not reach the dashboard (${e.message}); trying again.`);
+  }
+}
+
+// Wait for the link instead of stopping: the bot starts by itself once it is linked.
 for (;;) {
-  if (BOT_TOKEN) {
+  if (!token) await hello();
+  if (token) {
     try {
       await restoreSession();
       break;
     } catch (e) {
-      console.error("Waiting for the dashboard:", explain(e.message));
+      console.error("Could not load the saved login:", e.message);
     }
   }
-  await sleep(20_000);
+  await sleep(15_000);
 }
 await connect();
 
@@ -206,3 +271,9 @@ setInterval(backupSession, 60_000);
 setInterval(() => {
   if (state === "online") api("POST", "/status", { state: "online", qr: null, phone }).catch(() => {});
 }, 60_000);
+// After a new link code is issued, or a restart of the dashboard link, ask again.
+setInterval(() => {
+  if (!token) hello();
+}, 15_000);
+// Keeps the free host awake between visits.
+if (SELF_URL) setInterval(() => fetch(SELF_URL).catch(() => {}), 10 * 60_000);
